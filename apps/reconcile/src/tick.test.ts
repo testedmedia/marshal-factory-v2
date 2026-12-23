@@ -47,6 +47,28 @@ describeDb("the reconcile cron on Postgres", () => {
     ]);
   });
 
+  test("a start Render refuses for its task-run rate limit skips the minute, and the next minute starts the run", async () => {
+    const refused = Object.assign(new Error("Failed to run task: task run rate limit exceeded for this workspace"), { statusCode: 429 });
+    const throttled: TaskStarter = { ...tasks, start: async () => Promise.reject(refused) };
+    await recordHeartbeat(pg.db, { name: "reconcile", detail: [] }, new Date("2026-11-26T10:05:00.000Z"));
+    await pg.db.execute(sql`insert into job_wakes (job, wake_at, version) values ('dashboard:a', '2026-11-26T10:06:30Z', 1)`);
+    expect(await tick(throttled, pg.db, new Date("2026-11-26T10:07:00.200Z"))).toEqual({
+      at: "2026-11-26T10:07:00.000Z",
+      started: null,
+      reasons: ["wake_due"],
+      throttled: true,
+    });
+    expect((await readHeartbeats(pg.db)).cron).toEqual({ at: new Date("2026-11-26T10:07:00.000Z"), reading: { started: false, reasons: ["wake_due"] } });
+    expect((await tick(tasks, pg.db, new Date("2026-11-26T10:08:00.200Z"))).started).toEqual({ runId: "trn-1" });
+  });
+
+  test("any other failed start still fails the minute", async () => {
+    const broken: TaskStarter = { ...tasks, start: async () => Promise.reject(Object.assign(new Error("server error"), { statusCode: 500 })) };
+    await recordHeartbeat(pg.db, { name: "reconcile", detail: [] }, new Date("2026-11-26T10:05:00.000Z"));
+    await pg.db.execute(sql`insert into job_wakes (job, wake_at, version) values ('dashboard:a', '2026-11-26T10:06:30Z', 1)`);
+    await expect(tick(broken, pg.db, new Date("2026-11-26T10:07:00.200Z"))).rejects.toThrow("server error");
+  });
+
   test("a factory reconcile never ticked in starts it at once, and a poll minute starts it with no wake due", async () => {
     expect((await tick(tasks, pg.db, new Date("2026-11-26T10:07:00Z"))).reasons).toEqual(["first_tick"]);
     await recordHeartbeat(pg.db, { name: "reconcile", detail: [] }, new Date("2026-11-26T10:07:00.000Z"));
